@@ -1,20 +1,19 @@
 """A small, configurable image LeJEPA training and inference pipeline."""
 
 from __future__ import annotations
-
 import json
 import random
 from dataclasses import asdict, dataclass
 from pathlib import Path
-
 import numpy as np
 import torch
 from PIL import Image
 from torch import nn
 from torch.nn import functional as F
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader
 from torchvision import models, transforms
 
+from .helper import TwoViewImageDataset
 
 @dataclass
 class LeJEPAConfig:
@@ -41,27 +40,25 @@ class LeJEPAConfig:
         if self.sigreg_t_points % 2 == 0: raise ValueError("sigreg_t_points must be odd")
 
 
-class TwoViewImageDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
-    """Load images and produce two augmented views."""
-    EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
-    def __init__(self, root: str | Path, image_size: int) -> None:
-        self.root = Path(root)
-        if not self.root.is_dir(): raise FileNotFoundError(f"Training image directory does not exist: {self.root}")
-        self.paths = sorted(path for path in self.root.rglob("*") if path.is_file() and path.suffix.lower() in self.EXTENSIONS)
-        if not self.paths: raise ValueError(f"No supported images found under {self.root}")
-        self.view_transform = transforms.Compose([
-            transforms.RandomResizedCrop(image_size, scale=(0.5, 1.0)),
-            transforms.RandomHorizontalFlip(),
-            transforms.RandomApply([transforms.ColorJitter(0.4, 0.4, 0.4, 0.1)], p=0.8),
-            transforms.RandomGrayscale(p=0.2),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
-        ])
+class ProjectionHead(nn.Module):
+    def __init__(self, input_dim: int, output_dim: int) -> None:
+        super().__init__()
+        self.layers = nn.Sequential(
+            nn.Linear(input_dim, 2048),
+            nn.LayerNorm(2048),
+            nn.GELU(),
+            nn.Linear(2048, output_dim)
+        )
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor: return self.layers(x)
 
-    def __len__(self) -> int: return len(self.paths)
-
-    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
-        with Image.open(self.paths[index]) as image:
-            image = image.convert("RGB")
-            return self.view_transform(image), self.view_transform(image)
+class Predictor(nn.Module):
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.layers = nn.Sequential(
+            nn.Linear(dim, dim * 2),
+            nn.GELU(),
+            nn.Linear(dim * 2, dim)
+        )
+    def forward(self, x: torch.Tensor) -> torch.Tensor: return self.layers(x)
 
