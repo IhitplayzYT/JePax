@@ -1,5 +1,3 @@
-"""A small, configurable image LeJEPA training and inference pipeline."""
-
 from __future__ import annotations
 import json
 import random
@@ -61,4 +59,55 @@ class Predictor(nn.Module):
             nn.Linear(dim * 2, dim)
         )
     def forward(self, x: torch.Tensor) -> torch.Tensor: return self.layers(x)
+
+class LeJEPAModel(nn.Module):
+
+    def __init__(self, config: LeJEPAConfig | None = None) -> None:
+        super().__init__()
+        self.config = config or LeJEPAConfig()
+        self.encoder = models.resnet18(weights=None) 
+        features = self.encoder.fc.in_features
+        self.encoder.fc = nn.Identity()
+        self.projector = ProjectionHead(features, self.config.embed_dim)
+        self.predictor = Predictor(self.config.embed_dim)
+        self.register_buffer("sigreg_t",torch.linspace(0.0, self.config.sigreg_t_max, self.config.sigreg_t_points))
+        self.register_buffer("sigreg_weights",self._trapezoid_weights(self.config.sigreg_t_points, self.config.sigreg_t_max))
+
+    def encode(self, images: torch.Tensor) -> torch.Tensor:
+        """Projectd image representation """
+        return self.projector(self.encoder(images))
+
+    @staticmethod
+    def _trapezoid_weights(points: int, t_max: float) -> torch.Tensor:
+        """ Integral from -inf to inf using trapezoid rule for symmetric fns"""
+        """ dt * (v(t) + 2 * (k=2 -> k=M-1)sum(v(k)) + v(M))"""
+        M = t_max / (points - 1) # No of cross sectional trapezoids
+        w = torch.full((points,), 2.0 * M)
+        w[0] = w[-1] = M 
+        return w 
+
+    def sigreg(self, embeddings: torch.Tensor) -> torch.Tensor:
+        """Epps Pulley gaussian test over rand sampled dirs """
+        # Choose random normalised directionsn to do the test 
+        dirs = torch.randn(self.config.sigreg_slices,embeddings.shape[-1],device=embeddings.device,dtype=embeddings.dtype) # Create multivariate gaussian tensors
+        dirs = F.normalize(dirs, dim=1) # Normalise so that on projection we get univariate gaussainn distrib behavior
+        proj = embeddings @ dirs.T 
+        tX = proj.unsqueeze(-1) * self.sigreg_t.to(embeddings)
+        real = tX.cos().mean(dim=0) # charecteristic fn of dirstib = E|e^tX| = E|cos(tX)| + i * E[sin(tx)]
+        imag = tX.sin().mean(dim=0)
+        target = torch.exp(-0.5 * self.sigreg_t.to(embeddings).square()) # gaussian charecteriustic = e ^ (-0.5 * t^2)
+        diffs = (real - target).square() + imag.square()
+        integrand = diffs * target * self.sigreg_weights.to(embeddings)
+        return integrand.sum(dim=-1).mean() * embeddings.shape[0]
+
+    def objective(self, a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """ a and b are augemented same images we check losses between their resp encoded info fromt he two diff augemntatins and add 2 way loss"""
+        z_a = self.encode(a)
+        z_b = self.encode(b)
+        pred = 0.5 * (F.mse_loss(self.predictor(z_a), z_b) + F.mse_loss(self.predictor(z_b), z_a))
+        reg = self.sigreg(torch.cat((z_a, z_b), dim=0))
+        loss = (1.0 - self.config.sigreg_weight) * pred + self.config.sigreg_weight * reg # L = L_pred * (1 - w) + L_reg * w
+        return loss, {"prediction": pred.detach(), "sigreg": reg.detach()}
+
+    def forward(self, images: torch.Tensor) -> torch.Tensor: return self.encode(images)
 
