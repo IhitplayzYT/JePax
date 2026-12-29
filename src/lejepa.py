@@ -111,3 +111,86 @@ class LeJEPAModel(nn.Module):
 
     def forward(self, images: torch.Tensor) -> torch.Tensor: return self.encode(images)
 
+class LeJEPA:
+    """ LeJEPA pipeline """
+
+    def __init__(self, config: LeJEPAConfig | None = None) -> None:
+        self.config = config or LeJEPAConfig()
+        self.device = self.dev(self.config.device)
+        self.model = LeJEPAModel(self.config).to(self.device)
+
+    @staticmethod
+    def dev(dev_str: str) -> torch.device:
+        if dev_str == "auto": return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = torch.device(dev_str)
+        if device.type == "cuda" and not torch.cuda.is_available(): raise RuntimeError("CUDA is not available")
+        return device
+
+    def train(self, data_dir: str | Path, checkpoint_path: str | Path) -> Path:
+        """Train on an image dir """
+        random.seed(self.config.seed)
+        np.random.seed(self.config.seed)
+        torch.manual_seed(self.config.seed)
+        if torch.cuda.is_available(): torch.cuda.manual_seed_all(self.config.seed)
+        dataset = TwoViewImageDataset(data_dir, self.config.image_size)
+        loader = DataLoader(dataset,batch_size=self.config.batch_size,shuffle=True,num_workers=self.config.num_workers,pin_memory=self.device.type == "cuda",drop_last=False,)
+        optim = torch.optim.AdamW(self.model.parameters(),lr=self.config.lr,weight_decay=self.config.weight_decay,)
+        ckpt = Path(checkpoint_path)
+        ckpt.parent.mkdir(parents=True, exist_ok=True)
+        for epoch in range(1, self.config.epochs + 1):
+            self.model.train()
+            tots = {"loss": 0.0, "prediction": 0.0, "sigreg": 0.0}
+            batch = 0
+            for a, b in loader:
+                a = a.to(self.device, non_blocking=True)
+                b = b.to(self.device, non_blocking=True)
+                optim.zero_grad(set_to_none=True)
+                loss, parts = self.model.objective(a, b)
+                loss.backward()
+                optim.step()
+                tots["loss"] += loss.detach().item()
+                tots["prediction"] += parts["prediction"].item()
+                tots["sigreg"] += parts["sigreg"].item()
+                batch += 1
+            res = {name: value / max(batch, 1) for name, value in tots.items()}
+            print(f"epoch {epoch:03d}/{self.config.epochs} loss={res['loss']:.4f} pred={res['prediction']:.4f} sigreg={res['sigreg']:.4f}")
+            torch.save({"epoch": epoch,"config": asdict(self.config),"model_state": self.model.state_dict(),"optimizer_state": optim.state_dict(),"metrics": res},ckpt)
+        return ckpt
+
+    def load_checkpoint(self, checkpoint_path: str | Path) -> dict:
+        ckpt = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
+        if "config" in ckpt:
+            cfg = dict(ckpt["config"])
+            cfg["device"] = self.config.device
+            self.config = LeJEPAConfig(**cfg)
+            self.model = LeJEPAModel(self.config).to(self.device)
+        state = ckpt.get("model_state", ckpt)
+        self.model.load_state_dict(state)
+        return ckpt 
+
+    def infer(self,input_path: str | Path,checkpoint_path: str | Path,output_path: str | Path,) -> Path:
+        """Write embeddings for all images at the fir or singulalr img"""
+        self.load_checkpoint(checkpoint_path)
+        src = Path(input_path)
+        if src.is_file(): paths = [src]
+        elif src.is_dir(): paths = sorted(path for path in src.rglob("*") if path.is_file() and path.suffix.lower() in TwoViewImageDataset.EXTENSIONS)
+        else: raise FileNotFoundError(f"Path/File not exist: {src}")
+        if not paths: raise ValueError(f"No images found in {src}")
+        output = Path(output_path)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        transform = transforms.Compose([
+            transforms.Resize((self.config.image_size, self.config.image_size)),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225))
+        ])
+        self.model.eval()
+        res = []
+        with torch.inference_mode():
+            for path in paths:
+                with Image.open(path) as img: tensor = transform(img.convert("RGB")).unsqueeze(0).to(self.device)
+                embedding = self.model(tensor).squeeze(0).cpu().numpy().astype(float).tolist()
+                res.append({"image": str(path), "embedding": embedding})
+        output.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        return output
+
+LeJEPAPipeline = LeJEPA
